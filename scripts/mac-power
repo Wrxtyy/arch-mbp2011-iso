@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+readonly ROOT_HELPER="/usr/local/libexec/mac-power-root"
+readonly PICOM_CMD_FILE="/tmp/mac-power-picom.cmd"
+readonly BRIGHTNESS_STATE_FILE="${XDG_RUNTIME_DIR:-/tmp}/mac-power-brightness.state"
+
+usage() {
+    echo "Usage: mac-power {max|bal|eco [--keep-bt] [--keep-brightness]|status|calibrate-gpu}" >&2
+    exit 1
+}
+
+run_root() {
+    if [[ "$EUID" -eq 0 ]]; then
+        "$ROOT_HELPER" "$@"
+    else
+        sudo "$ROOT_HELPER" "$@"
+    fi
+}
+
+is_uint() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+has_xfce_compositor() {
+    command -v xfconf-query >/dev/null 2>&1 || return 1
+    pgrep -u "$(id -u)" -x xfwm4 >/dev/null 2>&1 && return 0
+    xfconf-query -c xfwm4 -p /general/use_compositing >/dev/null 2>&1
+}
+
+compositor_off() {
+    local pid
+    if has_xfce_compositor; then
+        xfconf-query -c xfwm4 -p /general/use_compositing -s false >/dev/null 2>&1 || true
+        return 0
+    fi
+
+    if pgrep -u "$(id -u)" -x picom >/dev/null 2>&1; then
+        pid="$(pgrep -u "$(id -u)" -x picom | head -n 1)"
+        if [[ -n "$pid" && -r "/proc/$pid/cmdline" ]]; then
+            cp "/proc/$pid/cmdline" "$PICOM_CMD_FILE"
+            chmod 0600 "$PICOM_CMD_FILE" 2>/dev/null || true
+        fi
+        pkill -u "$(id -u)" -x picom >/dev/null 2>&1 || true
+    fi
+}
+
+compositor_on() {
+    local -a cmd_args=()
+    if has_xfce_compositor; then
+        xfconf-query -c xfwm4 -p /general/use_compositing -s true >/dev/null 2>&1 || true
+        return 0
+    fi
+
+    if [[ -f "$PICOM_CMD_FILE" ]] && ! pgrep -u "$(id -u)" -x picom >/dev/null 2>&1; then
+        mapfile -d '' cmd_args <"$PICOM_CMD_FILE"
+        if (( ${#cmd_args[@]} > 0 )) && [[ "${cmd_args[0]}" == *picom ]]; then
+            nohup "${cmd_args[@]}" >/dev/null 2>&1 &
+            disown || true
+        fi
+        rm -f "$PICOM_CMD_FILE"
+    fi
+}
+
+brightness_eco() {
+    command -v brightnessctl >/dev/null 2>&1 || return 0
+    if [[ ! -e "$BRIGHTNESS_STATE_FILE" ]]; then
+        brightnessctl get >"$BRIGHTNESS_STATE_FILE" 2>/dev/null || true
+    fi
+    brightnessctl set 35% >/dev/null 2>&1 || true
+}
+
+brightness_restore() {
+    local saved=""
+    command -v brightnessctl >/dev/null 2>&1 || return 0
+    [[ -f "$BRIGHTNESS_STATE_FILE" ]] || return 0
+    saved="$(<"$BRIGHTNESS_STATE_FILE")"
+    if is_uint "$saved"; then
+        brightnessctl set "$saved" >/dev/null 2>&1 || true
+    fi
+    rm -f "$BRIGHTNESS_STATE_FILE"
+}
+
+compositor_status() {
+    if has_xfce_compositor; then
+        local state
+        state="$(xfconf-query -c xfwm4 -p /general/use_compositing 2>/dev/null || echo "unknown")"
+        if [[ "$state" == "true" ]]; then
+            echo "xfwm4 (on)"
+        elif [[ "$state" == "false" ]]; then
+            echo "xfwm4 (off)"
+        else
+            echo "xfwm4 (unknown)"
+        fi
+    elif pgrep -u "$(id -u)" -x picom >/dev/null 2>&1; then
+        echo "picom (on)"
+    elif [[ -f "$PICOM_CMD_FILE" ]]; then
+        echo "picom (paused)"
+    else
+        echo "none/unknown"
+    fi
+}
+
+brightness_status() {
+    if command -v brightnessctl >/dev/null 2>&1; then
+        local cur max pct
+        cur="$(brightnessctl get 2>/dev/null || echo "")"
+        max="$(brightnessctl max 2>/dev/null || echo "")"
+        if is_uint "$cur" && is_uint "$max" && (( max > 0 )); then
+            pct="$(( cur * 100 / max ))"
+            echo "${pct}% (${cur}/${max})"
+            return 0
+        fi
+    fi
+    echo "n/a"
+}
+
+main() {
+    local mode="${1:-}"
+    local keep_bt=0
+    local keep_brightness=0
+    local arg
+
+    [[ -n "$mode" ]] || usage
+    shift
+
+    case "$mode" in
+        max|bal)
+            (( $# == 0 )) || usage
+            run_root "$mode"
+            compositor_on
+            brightness_restore
+            echo "mac-power: profile set to $mode"
+            ;;
+        eco)
+            for arg in "$@"; do
+                case "$arg" in
+                    --keep-bt) keep_bt=1 ;;
+                    --keep-brightness) keep_brightness=1 ;;
+                    *) usage ;;
+                esac
+            done
+            if (( keep_bt )); then
+                run_root eco --keep-bt
+            else
+                run_root eco
+            fi
+            compositor_off
+            if (( ! keep_brightness )); then
+                brightness_eco
+            fi
+            echo "mac-power: profile set to eco"
+            ;;
+        status)
+            (( $# == 0 )) || usage
+            run_root status
+            printf 'COMPOSITOR: %s\n' "$(compositor_status)"
+            printf 'BRIGHTNESS: %s\n' "$(brightness_status)"
+            ;;
+        calibrate-gpu)
+            (( $# == 0 )) || usage
+            run_root calibrate-gpu
+            ;;
+        *)
+            usage
+            ;;
+    esac
+}
+
+main "$@"

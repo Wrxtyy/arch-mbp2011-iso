@@ -1,0 +1,9 @@
+work/
+out/
+*.iso
+*.sha256
+*.pkg.tar.zst
+*.db*
+*.files*
+repo/
+.DS_Store

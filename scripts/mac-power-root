@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+readonly TLP_BIN="/usr/bin/tlp"
+readonly TLP_CONF="/etc/tlp.d/10-macbook-power.conf"
+readonly RAPL_LIMIT_FILE="/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
+readonly RAPL_MAX_FILE="/sys/class/powercap/intel-rapl:0/constraint_0_max_power_uw"
+readonly KBD_LED_FILE="/sys/class/leds/smc::kbd_backlight/brightness"
+readonly KBD_STATE_FILE="/run/mac-power-kbd.state"
+
+usage() {
+    echo "Usage: mac-power-root {max|bal|eco|eco --keep-bt|status|calibrate-gpu}" >&2
+    exit 1
+}
+
+is_uint() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+read_gpu_bounds() {
+    local card rpn rp0
+    for card in /sys/class/drm/card[0-9]*; do
+        [[ -d "$card" ]] || continue
+        if [[ -r "$card/gt_RPn_freq_mhz" && -r "$card/gt_RP0_freq_mhz" ]]; then
+            rpn="$(<"$card/gt_RPn_freq_mhz")"
+            rp0="$(<"$card/gt_RP0_freq_mhz")"
+            if is_uint "$rpn" && is_uint "$rp0" && (( rpn > 0 && rp0 >= rpn )); then
+                printf '%s %s\n' "$rpn" "$rp0"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+detect_tlp_profile_cmd() {
+    local mode="$1"
+    local help_text=""
+    if [[ -x "$TLP_BIN" ]]; then
+        help_text="$("$TLP_BIN" --help 2>&1 || true)"
+    fi
+
+    if grep -qE '(^|[[:space:]|])power-saver([[:space:]|]|$)' <<<"$help_text"; then
+        case "$mode" in
+            max) echo "performance" ;;
+            bal) echo "balanced" ;;
+            eco) echo "power-saver" ;;
+        esac
+    else
+        case "$mode" in
+            max) echo "ac" ;;
+            bal) echo "bat" ;;
+            eco) echo "bat" ;;
+        esac
+    fi
+}
+
+apply_tlp() {
+    local mode="$1"
+    local tlp_arg
+    if [[ ! -x "$TLP_BIN" ]]; then
+        echo "warn: $TLP_BIN not found, skipping TLP switch" >&2
+        return 0
+    fi
+    tlp_arg="$(detect_tlp_profile_cmd "$mode")"
+    "$TLP_BIN" "$tlp_arg" >/dev/null
+}
+
+apply_rapl() {
+    local target_uw="$1"
+    local max_uw=""
+
+    if [[ ! -e "$RAPL_LIMIT_FILE" || ! -w "$RAPL_LIMIT_FILE" ]]; then
+        echo "info: Intel RAPL limit file not writable, skipping" >&2
+        return 0
+    fi
+
+    if [[ -r "$RAPL_MAX_FILE" ]]; then
+        max_uw="$(<"$RAPL_MAX_FILE")"
+        if is_uint "$max_uw" && (( max_uw > 0 && target_uw > max_uw )); then
+            target_uw="$max_uw"
+        fi
+    fi
+
+    printf '%s\n' "$target_uw" >"$RAPL_LIMIT_FILE"
+}
+
+save_and_dim_kbd() {
+    [[ -w "$KBD_LED_FILE" ]] || return 0
+    if [[ ! -e "$KBD_STATE_FILE" && -r "$KBD_LED_FILE" ]]; then
+        cat "$KBD_LED_FILE" >"$KBD_STATE_FILE"
+    fi
+    printf '0\n' >"$KBD_LED_FILE"
+}
+
+restore_kbd() {
+    local saved=""
+    [[ -f "$KBD_STATE_FILE" ]] || return 0
+    saved="$(<"$KBD_STATE_FILE")"
+    if [[ -w "$KBD_LED_FILE" ]] && is_uint "$saved"; then
+        printf '%s\n' "$saved" >"$KBD_LED_FILE"
+    fi
+    rm -f "$KBD_STATE_FILE"
+}
+
+set_bluetooth() {
+    local action="$1"
+    command -v rfkill >/dev/null 2>&1 || return 0
+    rfkill "$action" bluetooth >/dev/null 2>&1 || true
+}
+
+calibrate_gpu() {
+    local bounds min_mhz max_mhz suf_prf suf_bal suf_sav tmp_file
+    if ! bounds="$(read_gpu_bounds)"; then
+        echo "error: could not read gt_RPn_freq_mhz / gt_RP0_freq_mhz from /sys/class/drm" >&2
+        exit 1
+    fi
+    read -r min_mhz max_mhz <<<"$bounds"
+
+    if [[ ! -f "$TLP_CONF" ]]; then
+        echo "error: $TLP_CONF does not exist" >&2
+        exit 1
+    fi
+
+    if grep -q '_ON_PRF=' "$TLP_CONF"; then
+        suf_prf="_ON_PRF"
+        suf_bal="_ON_BAL"
+        suf_sav="_ON_SAV"
+    else
+        suf_prf="_ON_AC"
+        suf_bal="_ON_BAT"
+        suf_sav="_ON_SAV"
+    fi
+
+    tmp_file="$(mktemp "${TLP_CONF}.XXXXXX")"
+    trap 'rm -f "$tmp_file"' RETURN
+
+    awk -v sp="$suf_prf" -v sb="$suf_bal" -v ss="$suf_sav" -v mn="$min_mhz" -v mx="$max_mhz" '
+        {
+            if ($0 ~ "^INTEL_GPU_(MIN|MAX|BOOST)_FREQ" sp "=") {
+                sub(/=.*/, "=" mx)
+            } else if ($0 ~ "^INTEL_GPU_(MIN|MAX|BOOST)_FREQ" sb "=") {
+                sub(/=.*/, "=0")
+            } else if ($0 ~ "^INTEL_GPU_(MIN|MAX|BOOST)_FREQ" ss "=") {
+                sub(/=.*/, "=" mn)
+            }
+            print
+        }
+    ' "$TLP_CONF" >"$tmp_file"
+
+    chmod 0644 "$tmp_file"
+    mv "$tmp_file" "$TLP_CONF"
+    trap - RETURN
+
+    echo "Calibrated Intel HD 3000 GPU bounds in $TLP_CONF: min=${min_mhz}MHz max=${max_mhz}MHz"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet tlp.service; then
+        "$TLP_BIN" start >/dev/null 2>&1 || true
+    fi
+}
+
+print_status() {
+    local gov="n/a" cur_mhz="n/a" boost="n/a"
+    local gpu_cur="n/a" gpu_min="n/a" gpu_max="n/a"
+    local rapl_w="n/a" kbd="n/a" bt="n/a" temps="n/a"
+    local f val card
+
+    if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+        gov="$(</sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+    fi
+    if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]]; then
+        val="$(</sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq)"
+        if is_uint "$val"; then
+            cur_mhz="$(( val / 1000 )) MHz"
+        fi
+    fi
+    if [[ -r /sys/devices/system/cpu/intel_pstate/no_turbo ]]; then
+        val="$(</sys/devices/system/cpu/intel_pstate/no_turbo)"
+        [[ "$val" == "0" ]] && boost="on" || boost="off"
+    elif [[ -r /sys/devices/system/cpu/cpufreq/boost ]]; then
+        val="$(</sys/devices/system/cpu/cpufreq/boost)"
+        [[ "$val" == "1" ]] && boost="on" || boost="off"
+    fi
+
+    for card in /sys/class/drm/card[0-9]*; do
+        [[ -d "$card" ]] || continue
+        if [[ -r "$card/gt_cur_freq_mhz" ]]; then
+            gpu_cur="$(<"$card/gt_cur_freq_mhz") MHz"
+        elif [[ -r "$card/gt_act_freq_mhz" ]]; then
+            gpu_cur="$(<"$card/gt_act_freq_mhz") MHz"
+        fi
+        [[ -r "$card/gt_min_freq_mhz" ]] && gpu_min="$(<"$card/gt_min_freq_mhz")"
+        [[ -r "$card/gt_max_freq_mhz" ]] && gpu_max="$(<"$card/gt_max_freq_mhz")"
+        if [[ "$gpu_cur" != "n/a" || "$gpu_min" != "n/a" ]]; then
+            break
+        fi
+    done
+
+    if [[ -r "$RAPL_LIMIT_FILE" ]]; then
+        val="$(<"$RAPL_LIMIT_FILE")"
+        if is_uint "$val"; then
+            rapl_w="$(awk -v u="$val" 'BEGIN { printf "%.1f W", u / 1000000 }')"
+        fi
+    fi
+
+    if [[ -r "$KBD_LED_FILE" ]]; then
+        kbd="$(<"$KBD_LED_FILE")"
+    fi
+
+    if command -v rfkill >/dev/null 2>&1; then
+        bt="$(rfkill list bluetooth 2>/dev/null | awk -F': ' '/Soft blocked:/ { print ($2 == "yes" ? "blocked" : "unblocked"); exit }')"
+        [[ -n "$bt" ]] || bt="n/a"
+    fi
+
+    if command -v sensors >/dev/null 2>&1; then
+        temps="$(sensors 2>/dev/null | awk '/Package id 0:|Core [0-9]+:|TC0P:|TG0P:/ { printf "%s ", $0 }' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    fi
+    if [[ -z "$temps" || "$temps" == "n/a" ]]; then
+        temps=""
+        for f in /sys/class/thermal/thermal_zone*/temp; do
+            [[ -r "$f" ]] || continue
+            val="$(<"$f")"
+            if is_uint "$val"; then
+                temps+="$(( val / 1000 ))C "
+            fi
+        done
+        temps="${temps% }"
+        [[ -n "$temps" ]] || temps="n/a"
+    fi
+
+    printf 'CPU: gov=%s freq=%s boost=%s\n' "$gov" "$cur_mhz" "$boost"
+    printf 'GPU: cur=%s range=%s-%s MHz\n' "$gpu_cur" "$gpu_min" "$gpu_max"
+    printf 'RAPL: limit=%s\n' "$rapl_w"
+    printf 'TEMP: %s\n' "$temps"
+    printf 'KBD_LED: %s | BT: %s\n' "$kbd" "$bt"
+}
+
+main() {
+    local action="${1:-}"
+    local opt="${2:-}"
+
+    case "$#" in
+        1)
+            case "$action" in
+                max)
+                    apply_tlp max
+                    apply_rapl 38000000
+                    restore_kbd
+                    set_bluetooth unblock
+                    ;;
+                bal)
+                    apply_tlp bal
+                    apply_rapl 35000000
+                    restore_kbd
+                    set_bluetooth unblock
+                    ;;
+                eco)
+                    apply_tlp eco
+                    apply_rapl 14000000
+                    save_and_dim_kbd
+                    set_bluetooth block
+                    ;;
+                status)
+                    print_status
+                    ;;
+                calibrate-gpu)
+                    calibrate_gpu
+                    ;;
+                *)
+                    usage
+                    ;;
+            esac
+            ;;
+        2)
+            if [[ "$action" == "eco" && "$opt" == "--keep-bt" ]]; then
+                apply_tlp eco
+                apply_rapl 14000000
+                save_and_dim_kbd
+            else
+                usage
+            fi
+            ;;
+        *)
+            usage
+            ;;
+    esac
+}
+
+main "$@"
